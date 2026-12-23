@@ -1,6 +1,7 @@
 // The Stillfield page. Media is decoded here frame by frame (seeking, never playing) and screened in a worker.
 import { decodeGif, loopGifFrames, CLIPS } from '../../src/core/index.ts';
 import type { Report, WorstWindow } from '../../src/core/index.ts';
+import { fmtTime as fmt } from '../../src/core/format.ts';
 import type { FieldSnapshot, FromWorker, Still, ToWorker } from './protocol.ts';
 import { areaChart, fixChart, rateChart, setChartWidth } from './charts.ts';
 import { drawField, drawStill } from './field.ts';
@@ -34,12 +35,20 @@ interface Result {
 }
 
 let worker: Worker | null = null;
-let cancelled = false;
+let job = new AbortController();
 let current: Result | null = null;
 let selected = 0;
 
-function newWorker(): Worker {
+/** Ends the job on screen, its worker included, and returns the signal of the next one. */
+function newJob(): AbortSignal {
+  job.abort();
   worker?.terminate();
+  worker = null;
+  job = new AbortController();
+  return job.signal;
+}
+
+function newWorker(): Worker {
   worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
   return worker;
 }
@@ -75,10 +84,6 @@ function fail(message: string, cli?: string): void {
   pre.textContent = cli ?? '';
 }
 
-const fmt = (s: number) => {
-  const m = Math.floor(s / 60);
-  return `${m}:${(s - m * 60).toFixed(2).padStart(5, '0')}`;
-};
 const n0 = (v: number) => Math.round(v).toLocaleString('en-US');
 const rate = (v: number, min = false) => `${Number.isInteger(v) ? v : v.toFixed(1)}${min ? '+' : ''}`;
 
@@ -112,8 +117,7 @@ function displayFor(spec: string, w: number, h: number, kind: 'video' | 'gif'): 
 
 // ------------------------------------------------------------------ running a job
 
-function runJob(start: (w: Worker) => Promise<void>, name: string, synthetic: boolean, expectSeconds: number): void {
-  cancelled = false;
+function runJob(signal: AbortSignal, start: (w: Worker) => Promise<void>, name: string, synthetic: boolean, expectSeconds: number): void {
   const w = newWorker();
   const t0 = performance.now();
   busy(name, 0, 'Starting');
@@ -131,7 +135,7 @@ function runJob(start: (w: Worker) => Promise<void>, name: string, synthetic: bo
   };
   w.onerror = (e) => fail(`The analysis stopped: ${e.message}`);
   start(w).catch((err) => {
-    if (!cancelled) fail(err instanceof Error ? err.message : String(err));
+    if (!signal.aborted) fail(err instanceof Error ? err.message : String(err));
   });
 }
 
@@ -139,7 +143,7 @@ function post(w: Worker, m: ToWorker, transfer: Transferable[] = []): void {
   w.postMessage(m, transfer);
 }
 
-async function screenVideo(blob: Blob, name: string): Promise<void> {
+async function screenVideo(blob: Blob, name: string, signal: AbortSignal): Promise<void> {
   const s = settings();
   const url = URL.createObjectURL(blob);
   const v = document.createElement('video');
@@ -147,6 +151,11 @@ async function screenVideo(blob: Blob, name: string): Promise<void> {
   v.preload = 'auto';
   v.playsInline = true;
   v.src = url;
+  const release = () => {
+    v.removeAttribute('src');
+    v.load();
+    URL.revokeObjectURL(url);
+  };
   try {
     await new Promise<void>((res, rej) => {
       v.addEventListener('loadeddata', () => res(), { once: true });
@@ -173,6 +182,7 @@ async function screenVideo(blob: Blob, name: string): Promise<void> {
     const total = lengthKnown ? Math.min(duration, MAX_SECONDS) : MAX_SECONDS;
     // The page never plays the video, so it reads the frame rate from the container and samples at that rate.
     const rate = await detectFrameRate(blob);
+    signal.throwIfAborted();
     const fps = s.fps === 'auto' ? (rate ? Math.min(rate.fps, MAX_SAMPLE_FPS) : MAX_SAMPLE_FPS) : Number(s.fps);
     const reasons: Reason[] = [];
     const cli = 'Screen the file with the command line, which reads every frame with its own timing.';
@@ -215,34 +225,40 @@ async function screenVideo(blob: Blob, name: string): Promise<void> {
     const notes = [
       `Decoded by this browser and sampled at ${Number.isInteger(fps) ? fps : fps.toFixed(3)} fps by seeking, aiming at the middle of each frame${rate ? ` (frame rate ${rate.fps.toFixed(3)} fps, read from the ${rate.container === 'mp4' ? 'MP4' : 'WebM'} file)` : ''}.`,
     ];
-    runJob(async (w) => {
-      post(w, { type: 'start', width: fw, height: fh, format: 'rgba', displayWidth: display.width, displayHeight: display.height, fps, areaRule: s.area, media: { source: name, kind: 'video', width: W, height: H, notes }, sampled: !(rate && fps >= rate.maxFps * 0.999), reasons });
-      const n = Math.floor(total * fps + 1e-6);
-      for (let i = 0; i < n; i++) {
-        if (cancelled) return;
-        const t = i / fps;
-        const end = Number.isFinite(v.duration) ? v.duration : total;
-        if (!lengthKnown && t >= end) break;
-        const target = Math.min(end - 1e-3, t + 0.5 / fps);
-        await new Promise<void>((res) => {
-          v.addEventListener('seeked', () => res(), { once: true });
-          v.currentTime = target;
-        });
-        ctx.drawImage(v, 0, 0, fw, fh);
-        const img = ctx.getImageData(0, 0, fw, fh);
-        post(w, { type: 'frame', data: img.data.buffer, t }, [img.data.buffer]);
+    runJob(signal, async (w) => {
+      try {
+        post(w, { type: 'start', width: fw, height: fh, format: 'rgba', displayWidth: display.width, displayHeight: display.height, fps, areaRule: s.area, media: { source: name, kind: 'video', width: W, height: H, notes }, sampled: !(rate && fps >= rate.maxFps * 0.999), reasons });
+        const n = Math.floor(total * fps + 1e-6);
+        for (let i = 0; i < n; i++) {
+          if (signal.aborted) return;
+          const t = i / fps;
+          const end = Number.isFinite(v.duration) ? v.duration : total;
+          if (!lengthKnown && t >= end) break;
+          const target = Math.min(end - 1e-3, t + 0.5 / fps);
+          await new Promise<void>((res) => {
+            v.addEventListener('seeked', () => res(), { once: true });
+            v.currentTime = target;
+          });
+          ctx.drawImage(v, 0, 0, fw, fh);
+          const img = ctx.getImageData(0, 0, fw, fh);
+          post(w, { type: 'frame', data: img.data.buffer, t }, [img.data.buffer]);
+        }
+        post(w, { type: 'end' });
+      } finally {
+        release();
       }
-      post(w, { type: 'end' });
     }, name, false, total);
   } catch (err) {
-    URL.revokeObjectURL(url);
+    release();
     throw err;
   }
 }
 
-async function screenGif(blob: Blob, name: string): Promise<void> {
+async function screenGif(blob: Blob, name: string, signal: AbortSignal): Promise<void> {
   const s = settings();
-  const gif = decodeGif(new Uint8Array(await blob.arrayBuffer()));
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  if (signal.aborted) return;
+  const gif = decodeGif(bytes);
   const seq = loopGifFrames(gif);
   const display = displayFor(s.display, gif.width, gif.height, 'gif');
   const total = seq[seq.length - 1]?.t ?? 0;
@@ -253,10 +269,10 @@ async function screenGif(blob: Blob, name: string): Promise<void> {
   const reasons: Reason[] = gif.truncated
     ? [{ code: 'incomplete', level: 'warn', message: `The GIF does not end with its trailer, so it was probably cut short; ${gif.frames.length} frames were read and later frames may be missing.` }]
     : [];
-  runJob(async (w) => {
+  runJob(signal, async (w) => {
     post(w, { type: 'start', width: gif.width, height: gif.height, format: 'rgba', displayWidth: display.width, displayHeight: display.height, fps: 30, areaRule: s.area, media: { source: name, kind: 'gif', width: gif.width, height: gif.height, notes }, sampled: false, reasons });
     for (let i = 0; i < seq.length; i++) {
-      if (cancelled) return;
+      if (signal.aborted) return;
       const copy = gif.frames[seq[i].frame].slice();
       post(w, { type: 'frame', data: copy.buffer, t: seq[i].t }, [copy.buffer]);
       if (i % 30 === 29) await new Promise((r) => setTimeout(r, 0));
@@ -265,14 +281,14 @@ async function screenGif(blob: Blob, name: string): Promise<void> {
   }, name, false, total);
 }
 
-async function screenBlob(blob: Blob, name: string): Promise<void> {
+async function screenBlob(blob: Blob, name: string, signal: AbortSignal): Promise<void> {
   const head = new Uint8Array(await blob.slice(0, 6).arrayBuffer());
   const isGif = head[0] === 0x47 && head[1] === 0x49 && head[2] === 0x46;
-  if (isGif) return screenGif(blob, name);
-  return screenVideo(blob, name);
+  if (isGif) return screenGif(blob, name, signal);
+  return screenVideo(blob, name, signal);
 }
 
-async function screenUrl(raw: string): Promise<void> {
+async function screenUrl(raw: string, signal: AbortSignal): Promise<void> {
   let url: URL;
   try {
     url = new URL(raw);
@@ -284,8 +300,9 @@ async function screenUrl(raw: string): Promise<void> {
   busy(url.href, 0, 'Fetching');
   let res: Response;
   try {
-    res = await fetch(url.href, { mode: 'cors' });
+    res = await fetch(url.href, { mode: 'cors', signal });
   } catch {
+    if (signal.aborted) return;
     fail('The file could not be fetched: the server is unreachable, or it does not let other pages read its files (cross origin). Download the file and drop it here, or screen the URL with the command line:', cli);
     return;
   }
@@ -300,7 +317,7 @@ async function screenUrl(raw: string): Promise<void> {
   }
   const blob = await res.blob();
   const name = decodeURIComponent(url.pathname.split('/').pop() || url.hostname);
-  await screenBlob(blob, name);
+  await screenBlob(blob, name, signal);
 }
 
 // ------------------------------------------------------------------ rendering
@@ -484,8 +501,16 @@ function esc(s: string): string {
 
 // ------------------------------------------------------------------ wiring
 
+/** Runs a job of its own and shows why it failed, unless it was stopped or replaced meanwhile. */
+function run(work: (signal: AbortSignal) => Promise<void>): void {
+  const signal = newJob();
+  work(signal).catch((e) => {
+    if (!signal.aborted) fail(e instanceof Error ? e.message : String(e));
+  });
+}
+
 function start(blob: Blob, name: string): void {
-  screenBlob(blob, name).catch((e) => fail(e instanceof Error ? e.message : String(e)));
+  run((signal) => screenBlob(blob, name, signal));
 }
 
 function setup(): void {
@@ -500,25 +525,21 @@ function setup(): void {
     e.preventDefault();
     drop.classList.toggle('is-over', on);
   };
-  for (const t of [drop, document.body]) {
-    t.addEventListener('dragover', over(true) as EventListener);
-    t.addEventListener('dragleave', over(false) as EventListener);
-    t.addEventListener('drop', ((e: DragEvent) => {
-      e.preventDefault();
-      drop.classList.remove('is-over');
-      const f = e.dataTransfer?.files?.[0];
-      if (f) start(f, f.name);
-    }) as EventListener);
-  }
+  // The whole page takes a drop. The zone is part of it, so it needs no listeners of its own.
+  document.body.addEventListener('dragover', over(true));
+  document.body.addEventListener('dragleave', over(false));
+  document.body.addEventListener('drop', (e) => {
+    over(false)(e);
+    const f = e.dataTransfer?.files?.[0];
+    if (f) start(f, f.name);
+  });
   $('url-form').addEventListener('submit', (e) => {
     e.preventDefault();
     const u = ($('url') as HTMLInputElement).value.trim();
-    if (u) screenUrl(u);
+    if (u) run((signal) => screenUrl(u, signal));
   });
   $('cancel').addEventListener('click', () => {
-    cancelled = true;
-    worker?.terminate();
-    worker = null;
+    newJob();
     show(current ? 'report' : 'empty');
   });
   $('again').addEventListener('click', () => {
@@ -546,7 +567,7 @@ function setup(): void {
       list.querySelectorAll('button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
       const name = b.dataset.name!;
       const spec = CLIPS.find((c) => c.name === name)!;
-      runJob(async (w) => post(w, { type: 'synthetic', name, areaRule: settings().area }), `${name}`, true, spec.duration);
+      runJob(newJob(), async (w) => post(w, { type: 'synthetic', name, areaRule: settings().area }), `${name}`, true, spec.duration);
     }),
   );
   // a synthetic clip can be preselected for screenshots and demos: #sample=<name>

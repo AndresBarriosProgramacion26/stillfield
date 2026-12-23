@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
-import { chromium, type Browser } from 'playwright-core';
+import { chromium, type Browser, type Page } from 'playwright-core';
 import { OUT, writeClip } from './helpers.ts';
 import { screen } from '../src/node/screen.ts';
 
@@ -160,4 +160,85 @@ test('a video whose length reads Infinity until its end is read is screened to i
   assert.equal(d.verdict, 'Pass', d.reasons);
   assert.doesNotMatch(d.reasons, /Infinity|300 s/);
   assert.ok(Date.now() - t0 < 45000, `took ${Date.now() - t0} ms`);
+});
+
+/** A page that counts the workers it starts and the object URLs it still holds. */
+async function openPage(): Promise<Page> {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  await page.addInitScript(`(() => {
+    window.__workers = 0;
+    window.__urls = 0;
+    window.Worker = class extends Worker { constructor(...a) { super(...a); window.__workers++; } };
+    const create = URL.createObjectURL, revoke = URL.revokeObjectURL;
+    URL.createObjectURL = (b) => { window.__urls++; return create.call(URL, b); };
+    URL.revokeObjectURL = (u) => { window.__urls--; revoke.call(URL, u); };
+  })();`);
+  await page.goto(`${base}/index.html`);
+  return page;
+}
+const count = (page: Page, name: '__workers' | '__urls') => page.evaluate((n) => (window as unknown as Record<string, number>)[n], name);
+
+test('a file dropped on the drop zone is screened once', async () => {
+  const page = await openPage();
+  const gif = (await readFile(await writeClip('pass-full-2hz', '.gif'))).toString('base64');
+  await page.evaluate((b64) => {
+    const data = new DataTransfer();
+    data.items.add(new File([Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))], 'clip.gif', { type: 'image/gif' }));
+    document.getElementById('drop')!.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: data }));
+  }, gif);
+  await page.waitForSelector('#report:not([hidden])', { timeout: 60000 });
+  assert.equal(await count(page, '__workers'), 1);
+  await page.close();
+});
+
+test('a URL whose file cannot be decoded says so', async () => {
+  const page = await openPage();
+  await page.route('**/not-a-video.png', (r) => r.fulfill({ contentType: 'image/png', body: 'not a video' }));
+  await page.fill('#url', `${base}/not-a-video.png`);
+  await page.press('#url', 'Enter');
+  await page.waitForSelector('#error:not([hidden])', { timeout: 10000 });
+  assert.match((await page.textContent('#error-text')) ?? '', /cannot decode this video/);
+  await page.close();
+});
+
+test('Stop during a download ends the job', async () => {
+  const page = await openPage();
+  const body = await readFile(await writeClip('pass-full-2hz', '.gif'));
+  await page.route('**/slow.gif', async (r) => {
+    await new Promise((ok) => setTimeout(ok, 1500));
+    await r.fulfill({ contentType: 'image/gif', body }).catch(() => {});
+  });
+  await page.fill('#url', `${base}/slow.gif`);
+  await page.press('#url', 'Enter');
+  await page.waitForSelector('#busy:not([hidden])');
+  await page.click('#cancel');
+  await page.waitForTimeout(4000);
+  assert.equal(await page.isVisible('#empty'), true);
+  assert.equal(await count(page, '__workers'), 0);
+  await page.close();
+});
+
+test('a URL that fails replaces the video being screened', async () => {
+  const page = await openPage();
+  await page.setInputFiles('#file', await writeClip('pass-full-2hz', '.mp4'));
+  await page.waitForFunction(() => /screened/.test(document.getElementById('busy-detail')!.textContent ?? ''), null, { timeout: 30000 });
+  await page.fill('#url', `${base}/missing.mp4`);
+  await page.press('#url', 'Enter');
+  await page.waitForSelector('#error:not([hidden])', { timeout: 10000 });
+  await page.waitForTimeout(2000);
+  assert.match((await page.textContent('#error:not([hidden]) #error-text', { timeout: 1000 })) ?? '', /404/);
+  await page.close();
+});
+
+test('a screened or stopped video is let go', async () => {
+  const page = await openPage();
+  const file = await writeClip('pass-full-2hz', '.mp4');
+  await page.setInputFiles('#file', file);
+  await page.waitForSelector('#report:not([hidden])', { timeout: 60000 });
+  assert.equal(await count(page, '__urls'), 0, 'after a finished screen');
+  await page.setInputFiles('#file', file);
+  await page.waitForSelector('#busy:not([hidden])');
+  await page.click('#cancel');
+  await page.waitForFunction(() => (window as unknown as { __urls: number }).__urls === 0, null, { timeout: 10000 });
+  await page.close();
 });
