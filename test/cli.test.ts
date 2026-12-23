@@ -81,6 +81,20 @@ test('SARIF 2.1.0 output', async () => {
   assert.match(res[0].message.text, /not a certification/);
 });
 
+test('SARIF 2.1.0 to stdout (--sarif -) prints clean JSON and rejects --json', () => {
+  const dir = writePngFolder('fail-full-5hz-30fps');
+  const r = runCli([dir, '--fps', '30', '--display', '1024x768', '--sarif', '-']);
+  assert.equal(r.code, 1, r.stderr);
+  const s = JSON.parse(r.stdout);
+  assert.equal(s.version, '2.1.0');
+  assert.ok(s.runs[0].results.length >= 1);
+  assert.match(r.stderr, /FAIL/);
+
+  const conflict = runCli([dir, '--json', '--sarif', '-']);
+  assert.equal(conflict.code, 2);
+  assert.match(conflict.stderr, /--json and --sarif -/);
+});
+
 test('missing ffmpeg gives a clear message and exit code 2', async () => {
   const file = await writeClip('pass-full-2hz', '.mp4');
   const r = runCli([file], { FFMPEG_PATH: '/nonexistent/ffmpeg', FFPROBE_PATH: '/nonexistent/ffprobe' });
