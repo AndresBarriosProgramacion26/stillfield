@@ -93,6 +93,16 @@ test('fail-on warn fails the job on a warning', async () => {
   assert.equal(runAction(dir, { INPUT_PATHS: warn, INPUT_FAIL_ON: 'warn' }).code, 1);
 });
 
+test('fail-on rejects unknown values with exit code 2', () => {
+  const dir = join(OUT, 'action-bad-fail-on');
+  mkdirSync(dir, { recursive: true });
+  for (const bad of ['warning', 'Warn']) {
+    const r = runAction(dir, { INPUT_FAIL_ON: bad });
+    assert.equal(r.code, 2);
+    assert.match(r.stdout + r.stderr, new RegExp(`fail-on must be fail or warn \\(got "${bad}"\\)`));
+  }
+});
+
 test('changed files mode finds media with non ASCII names (git path quoting is off)', async () => {
   const dir = join(OUT, 'action-unicode');
   rmSync(dir, { recursive: true, force: true });
